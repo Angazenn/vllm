@@ -12,7 +12,10 @@ import os
 from collections.abc import Iterable
 from contextlib import suppress
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import torch
 
 from vllm.logger import init_logger
 
@@ -195,6 +198,12 @@ class VmmDriver:
     def ensure_context(self, device_index: int) -> None:
         """Make sure a driver context for `device_index` is current."""
         raise NotImplementedError
+
+    def uint8_tensor(
+        self, ptr: int, num_bytes: int, device_index: int
+    ) -> torch.Tensor | None:
+        """Uint8 tensor over mapped memory, or None to wrap it through DLPack."""
+        return None
 
     def _check(self, result: int) -> None:
         if result == _SUCCESS:
@@ -552,6 +561,10 @@ def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -
 def get_vmm_driver() -> VmmDriver:
     import torch
 
+    from vllm.platforms import current_platform
+
+    if (driver := current_platform.get_vmm_driver()) is not None:
+        return driver
     if torch.version.hip is not None:
         return HipVmmDriver()
     return CudaVmmDriver()
@@ -570,7 +583,7 @@ def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:
         import torch
 
         if not torch.accelerator.is_available():
-            return "no CUDA/ROCm device is available"
+            return "no accelerator device is available"
         driver = get_vmm_driver()
         device_index = torch.accelerator.current_device_index()
         driver.ensure_context(device_index)

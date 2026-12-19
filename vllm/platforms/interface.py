@@ -1334,6 +1334,50 @@ class Platform:
         return cls._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU)
 
     @classmethod
+    def supports_extensible_kv_cache(cls) -> bool:
+        """Whether this platform supports VMM-backed extensible KV caches."""
+        return cls._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM)
+
+    @classmethod
+    def extensible_kv_cache_unsupported_reason(
+        cls, vllm_config: "VllmConfig", kv_cache_access: Any
+    ) -> str | None:
+        """Platform-specific reason the extensible KV cache cannot be used."""
+        from vllm.config.kv_transfer import KVCacheAccess
+
+        if cls._enum == PlatformEnum.ROCM and KVCacheAccess.REGISTERS in kv_cache_access:
+            # TODO: drop once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM and
+            # hsa_amd_portable_export_dmabuf accepts VMM ranges.
+            return (
+                "on ROCm, UCX and RDMA cannot yet register driver-mapped memory, "
+                "which connectors that register the KV cache (e.g. NIXL, Mooncake, "
+                "MoRIIO, UMBP) require"
+            )
+        return None
+
+    @classmethod
+    def get_vmm_driver(cls) -> Any | None:
+        """Return a platform-specific VmmDriver, or None for default CUDA/HIP."""
+        return None
+
+    @classmethod
+    def set_per_process_memory_fraction(
+        cls, fraction: float, device: torch.types.Device = None
+    ) -> None:
+        """Cap what torch's caching allocator may reserve on `device`."""
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
+
+    @classmethod
+    def extensible_kv_cache_margin_floor_bytes(cls) -> int:
+        """Minimum headroom margin kept free when sizing an extensible KV cache."""
+        return (3 if cls._enum == PlatformEnum.ROCM else 1) << 30
+
+    @classmethod
+    def extensible_kv_cache_non_torch_reserve_bytes(cls) -> int:
+        """Bytes kept free outside torch's caching allocator when capped."""
+        return (2 if cls._enum == PlatformEnum.ROCM else 1) << 29
+
+    @classmethod
     def check_and_update_eplb_config(cls, parallel_config: "ParallelConfig") -> None:
         """Choose and validate the platform's EPLB policy and communicator.
 

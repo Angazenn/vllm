@@ -3433,8 +3433,10 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not current_platform.is_cuda_alike():
-            unsupported = "it is only supported on CUDA and ROCm"
+        if not current_platform.supports_extensible_kv_cache():
+            unsupported = (
+                f"it is not supported on platform {current_platform.device_name}"
+            )
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -3463,14 +3465,12 @@ class VllmConfig:
                 "custom_mem_pool allocates the KV cache from a connector's "
                 "memory pool, which a driver-mapped cache cannot use"
             )
-        elif current_platform.is_rocm() and KVCacheAccess.REGISTERS in kv_cache_access:
-            # TODO: drop once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM and
-            # hsa_amd_portable_export_dmabuf accepts VMM ranges.
-            unsupported = (
-                "on ROCm, UCX and RDMA cannot yet register driver-mapped memory, "
-                "which connectors that register the KV cache (e.g. NIXL, Mooncake, "
-                "MoRIIO, UMBP) require"
+        elif (
+            platform_reason := current_platform.extensible_kv_cache_unsupported_reason(
+                self, kv_cache_access
             )
+        ) is not None:
+            unsupported = platform_reason
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
             raise ValueError(

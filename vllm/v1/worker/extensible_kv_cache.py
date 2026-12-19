@@ -61,14 +61,16 @@ logger = init_logger(__name__)
 # the allocator could serve it, and adversarial workloads reached up to 45%.
 # ROCr also maps kernel scratch outside the allocator when a kernel first needs
 # it, so ROCm keeps a larger floor.
-KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
+KV_CACHE_MARGIN_FLOOR_BYTES = current_platform.extensible_kv_cache_margin_floor_bytes()
 KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
 # which scales with the transient where these do not: serving grew them by at
 # most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
+KV_CACHE_NON_TORCH_RESERVE_BYTES = (
+    current_platform.extensible_kv_cache_non_torch_reserve_bytes()
+)
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
@@ -391,7 +393,7 @@ class ExtensibleKVCache:
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
-        torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+        current_platform.set_per_process_memory_fraction(fraction, self.buffer.device)
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
@@ -548,59 +550,65 @@ def extend_kv_cache(
         kv_cache.num_committed_blocks,
         kv_cache.physical_bytes / (1 << 30),
     )
-    forward_context = runner.compilation_config.static_forward_context
-    committed = kv_cache.committed_views(
-        runner.kv_cache_config,
-        runner.cache_config.get_resolved_kv_cache_layout(),
-        runner.kernel_block_sizes,
-    )
-    if committed is not None:
-        if runner.vllm_config.attention_config.hisparse_config is not None:
-            rebind_hisparse_device_caches(
-                forward_context=forward_context,
-                kv_cache_config=runner.kv_cache_config,
-                kv_caches=committed,
-            )
-        # As in `initialize_kv_cache`, draft groups map their views too.
-        attn_groups = [
-            group
-            for groups in runner.attn_groups
-            + getattr(runner.speculator, "attn_groups", [])
-            for group in groups
-        ]
-        # Host-resident layers do not move: they stay bound as at allocation,
-        # and their views resolve the layers sharing their KV.
-        host_resident_layers: set[str] = set()
-        for tensor in runner.kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
-                host_resident_layers.update(tensor.layers)
-        layers_to_rebind = {
-            name: layer
-            for name, layer in forward_context.items()
-            if name not in host_resident_layers
-        }
-        runner.kv_caches_by_layer = bind_kv_caches(
-            runner.kv_caches_by_layer | committed,
-            layers_to_rebind,
+    rebind = getattr(runner, "rebind_extensible_kv_cache", None)
+    if callable(rebind):
+        rebind(kv_cache, runner.kv_cache_config)
+    else:
+        forward_context = runner.compilation_config.static_forward_context
+        committed = kv_cache.committed_views(
             runner.kv_cache_config,
-            runner.vllm_config,
-            attn_groups,
+            runner.cache_config.get_resolved_kv_cache_layout(),
+            runner.kernel_block_sizes,
         )
-        runner.kv_caches = [
-            cache
-            for cache in runner.kv_caches_by_layer.values()
-            if cache.device == runner.device
-        ]
-        if runner.vllm_config.cache_config.use_replayssm:
-            from vllm.v1.worker.replayssm_utils import (
-                get_replayssm_block_copy_tensors,
-                initialize_replayssm_ring_trackers,
+        if committed is not None:
+            if runner.vllm_config.attention_config.hisparse_config is not None:
+                rebind_hisparse_device_caches(
+                    forward_context=forward_context,
+                    kv_cache_config=runner.kv_cache_config,
+                    kv_caches=committed,
+                )
+            # As in `initialize_kv_cache`, draft groups map their views too.
+            attn_groups = [
+                group
+                for groups in runner.attn_groups
+                + getattr(runner.speculator, "attn_groups", [])
+                for group in groups
+            ]
+            # Host-resident layers do not move: they stay bound as at allocation,
+            # and their views resolve the layers sharing their KV.
+            host_resident_layers: set[str] = set()
+            for tensor in runner.kv_cache_config.kv_cache_tensors:
+                if tensor.host_resident:
+                    host_resident_layers.update(tensor.layers)
+            layers_to_rebind = {
+                name: layer
+                for name, layer in forward_context.items()
+                if name not in host_resident_layers
+            }
+            runner.kv_caches_by_layer = bind_kv_caches(
+                runner.kv_caches_by_layer | committed,
+                layers_to_rebind,
+                runner.kv_cache_config,
+                runner.vllm_config,
+                attn_groups,
             )
+            runner.kv_caches = [
+                cache
+                for cache in runner.kv_caches_by_layer.values()
+                if cache.device == runner.device
+            ]
+            if runner.vllm_config.cache_config.use_replayssm:
+                from vllm.v1.worker.replayssm_utils import (
+                    get_replayssm_block_copy_tensors,
+                    initialize_replayssm_ring_trackers,
+                )
 
-            initialize_replayssm_ring_trackers(runner.kv_cache_config, forward_context)
-            runner.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
-                forward_context
-            )
+                initialize_replayssm_ring_trackers(
+                    runner.kv_cache_config, forward_context
+                )
+                runner.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
+                    forward_context
+                )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer
     )
